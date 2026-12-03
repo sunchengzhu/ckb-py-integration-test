@@ -1,0 +1,104 @@
+name: Acceptance 1759 (ckb-cli CORS)
+
+on:
+  push:
+    branches: [codex/ci-acceptance-1759]
+
+permissions:
+  contents: read
+
+jobs:
+  cors:
+    name: CORS acceptance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            ckb_asset: ckb_v0.210.0_x86_64-unknown-linux-gnu-portable.tar.gz
+            ckb_sha256: f7ea14476229883153eaef2f96aa3ae9e67c6f7254fe642aa06014cc6333d017
+          - os: macos-15-intel
+            ckb_asset: ckb_v0.210.0_x86_64-apple-darwin-portable.zip
+            ckb_sha256: 8b35c16405369afc486d956eed1cae573d3dd8f8d3da55e6f446ed4d9b7136f1
+
+    steps:
+      - name: Check out acceptance tests
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: a88ef398959ecc71dd262d0af4eb4ecadd35f06a
+          persist-credentials: false
+
+      - name: Check out ckb-cli PR 695
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: nervosnetwork/ckb-cli
+          ref: 5df02a7cbb67259e99eff7d064ce3861c2ade917
+          path: ckb-cli-src
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.10"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Build the pinned ckb-cli
+        working-directory: ckb-cli-src
+        run: |
+          rustup toolchain install 1.95.0 --profile minimal
+          cargo +1.95.0 build --locked --release --bin ckb-cli
+
+      - name: Install CKB v0.210.0
+        shell: bash
+        env:
+          CKB_ASSET: ${{ matrix.ckb_asset }}
+          CKB_SHA256: ${{ matrix.ckb_sha256 }}
+        run: |
+          release_dir="$RUNNER_TEMP/ckb-release"
+          mkdir -p "$release_dir"
+          cd "$release_dir"
+          curl -fLsS --retry 3 --retry-max-time 60 --max-time 120 -o "$CKB_ASSET" \
+            "https://github.com/nervosnetwork/ckb/releases/download/v0.210.0/$CKB_ASSET"
+          printf '%s  %s\n' "$CKB_SHA256" "$CKB_ASSET" | shasum -a 256 -c -
+          case "$CKB_ASSET" in
+            *.tar.gz) tar -xzf "$CKB_ASSET"; portable_dir="${CKB_ASSET%.tar.gz}" ;;
+            *.zip) unzip -q "$CKB_ASSET"; portable_dir="${CKB_ASSET%.zip}" ;;
+          esac
+          node="$release_dir/$portable_dir/ckb"
+          test -x "$node"
+          printf 'CKB_TEST_BINARY=%s\n' "$node" >> "$GITHUB_ENV"
+
+      - name: Run the PR 695 acceptance suite
+        shell: bash
+        run: |
+          export CKB_CLI_BIN="$GITHUB_WORKSPACE/ckb-cli-src/target/release/ckb-cli"
+          results="$RUNNER_TEMP/acceptance-1759"
+          mkdir -p "$results"
+          {
+            uname -sm
+            git rev-parse HEAD
+            git -C ckb-cli-src rev-parse HEAD
+            "$CKB_CLI_BIN" --version
+            "$CKB_TEST_BINARY" --version
+            python --version
+            python -m pytest --version
+            shasum -a 256 "$CKB_CLI_BIN" "$CKB_TEST_BINARY"
+          } | tee "$results/versions.txt"
+          python -m pytest -q -o addopts= suites/ckb_cli/tests/test_api_server_cors.py \
+            --basetemp "$RUNNER_TEMP/acceptance-pytest" --junitxml "$results/pytest.xml"
+
+      - name: Upload results and service logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: acceptance-1759-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/acceptance-1759/
+            ${{ runner.temp }}/acceptance-pytest/**/node.log
+            ${{ runner.temp }}/acceptance-pytest/**/api-server-*.log
+          if-no-files-found: warn
+          retention-days: 14
