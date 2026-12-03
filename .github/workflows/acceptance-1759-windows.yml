@@ -1,0 +1,104 @@
+name: Acceptance 1759 (Windows)
+
+on:
+  push:
+    branches: [codex/ci-acceptance-1759-windows]
+
+permissions:
+  contents: read
+
+jobs:
+  cors:
+    name: CORS acceptance (windows-2022)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Check out acceptance tests
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: a88ef398959ecc71dd262d0af4eb4ecadd35f06a
+          persist-credentials: false
+
+      - name: Check out ckb-cli PR 695
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: nervosnetwork/ckb-cli
+          ref: 5df02a7cbb67259e99eff7d064ce3861c2ade917
+          path: ckb-cli-src
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: "3.10"
+
+      - name: Install Python dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Build the pinned Windows ckb-cli
+        working-directory: ckb-cli-src
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $mingwBin = @('C:\mingw64\bin', 'C:\msys64\mingw64\bin') |
+            Where-Object { Test-Path (Join-Path $_ 'gcc.exe') } |
+            Select-Object -First 1
+          if (-not $mingwBin) { throw 'The runner MinGW x64 toolchain is missing.' }
+          $env:PATH = "$mingwBin;$env:PATH"
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'ckb-cli-target'
+          $toolchain = '1.95.0-x86_64-pc-windows-msvc'
+          rustup toolchain install $toolchain --profile minimal
+          cargo "+$toolchain" build --locked --release --bin ckb-cli
+
+      - name: Install CKB v0.210.0
+        run: |
+          $asset = 'ckb_v0.210.0_x86_64-pc-windows-msvc.zip'
+          $sha = 'a4f7300e5ed1753ab38fc9a9c234a3134589dc18ea66716acdd2b1d0474c7b83'
+          $archive = Join-Path $env:RUNNER_TEMP $asset
+          Invoke-WebRequest "https://github.com/nervosnetwork/ckb/releases/download/v0.210.0/$asset" `
+            -OutFile $archive -MaximumRetryCount 3 -TimeoutSec 120
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $sha) {
+            throw 'Unexpected CKB archive SHA-256.'
+          }
+          $releaseDir = Join-Path $env:RUNNER_TEMP 'ckb-release'
+          Expand-Archive -LiteralPath $archive -DestinationPath $releaseDir
+          $node = Join-Path $releaseDir 'ckb_v0.210.0_x86_64-pc-windows-msvc\ckb.exe'
+          if (-not (Test-Path -LiteralPath $node -PathType Leaf)) { throw 'Missing ckb.exe.' }
+          "CKB_TEST_BINARY=$node" >> $env:GITHUB_ENV
+
+      - name: Run the PR 695 acceptance suite
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $env:CKB_CLI_BIN = Join-Path $env:RUNNER_TEMP 'ckb-cli-target\release\ckb-cli.exe'
+          $results = Join-Path $env:RUNNER_TEMP 'acceptance-1759'
+          $testTemp = Join-Path $env:RUNNER_TEMP 'acceptance-pytest'
+          $junit = Join-Path $results 'pytest.xml'
+          New-Item -ItemType Directory -Path $results | Out-Null
+          & {
+            "Windows $env:PROCESSOR_ARCHITECTURE"
+            git rev-parse HEAD
+            git -C ckb-cli-src rev-parse HEAD
+            & $env:CKB_CLI_BIN --version
+            & $env:CKB_TEST_BINARY --version
+            python --version
+            python -m pytest --version
+            Get-FileHash $env:CKB_CLI_BIN, $env:CKB_TEST_BINARY -Algorithm SHA256 |
+              Format-List Hash, Path | Out-String -Width 4096
+          } | Tee-Object -FilePath (Join-Path $results 'versions.txt')
+          python -m pytest -q -o 'addopts=' suites/ckb_cli/tests/test_api_server_cors.py `
+            --basetemp $testTemp --junitxml $junit
+
+      - name: Upload results and service logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: acceptance-1759-windows-2022
+          path: |
+            ${{ runner.temp }}/acceptance-1759/
+            ${{ runner.temp }}/acceptance-pytest/**/node.log
+            ${{ runner.temp }}/acceptance-pytest/**/api-server-*.log
+          if-no-files-found: warn
+          retention-days: 14
